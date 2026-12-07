@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "logfudge"
+dynamic = ["version"]
+description = "Record the filesystem and log changes a program causes and replay them elsewhere"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "Sara Mihalič"}]
+dependencies = ["watchdog>=2.1", "psutil>=5.8"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+logfudge = "logfudge.cli:main"
+
+[tool.setuptools]
+packages = ["logfudge"]
+
+[tool.setuptools.dynamic]
+version = {attr = "logfudge.__version__"}
