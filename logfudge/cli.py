@@ -4,6 +4,7 @@ import os
 import sys
 
 from . import __version__, traceformat, tracer
+from .replay import Replayer
 
 
 def cmd_trace(args):
@@ -26,6 +27,22 @@ def cmd_trace(args):
           f"{len(t['processes'])} processes, {len(t['journal'])} journal "
           f"entries -> {args.output}", file=sys.stderr)
     return 0 if t["returncode"] == 0 else 1
+
+
+def cmd_replay(args):
+    trace = traceformat.load(args.trace)
+    if os.path.realpath(args.target_root) == "/" and not (args.dry_run or args.yes):
+        answer = input(f"Replay {len(trace['changes'])} changes onto this "
+                       f"system's root? [y/N] ")
+        if answer.strip().lower() != "y":
+            return 1
+    r = Replayer(args.target_root, dry_run=args.dry_run,
+                 owners=not args.no_owners, journal=args.journal)
+    report = r.run(trace)
+    sys.stdout.flush()
+    print(f"\napplied {report.applied}, skipped {report.skipped}, "
+          f"failed {report.failed}", file=sys.stderr)
+    return 1 if report.failed else 0
 
 
 def cmd_show(args):
@@ -86,6 +103,17 @@ def main(argv=None):
     t.add_argument("--no-journal", action="store_true", help="do not read journalctl")
     t.add_argument("command", nargs=argparse.REMAINDER, help="-- program [args...]")
     t.set_defaults(func=cmd_trace)
+
+    r = sub.add_parser("replay", help="apply a trace")
+    r.add_argument("trace")
+    r.add_argument("-t", "--target-root", required=True,
+                   help="directory the trace is replayed into, / for the live system")
+    r.add_argument("-n", "--dry-run", action="store_true")
+    r.add_argument("--no-owners", action="store_true", help="do not chown")
+    r.add_argument("--journal", action="store_true",
+                   help="also re-send captured journal entries with logger")
+    r.add_argument("-y", "--yes", action="store_true", help="do not ask before replaying onto /")
+    r.set_defaults(func=cmd_replay)
 
     s = sub.add_parser("show", help="summary of a trace")
     s.add_argument("trace")
