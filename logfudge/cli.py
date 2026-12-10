@@ -16,7 +16,8 @@ def cmd_trace(args):
     t = tracer.trace(args.command, watch=args.watch, exclude=args.exclude,
                      append_globs=args.append, timeout=args.timeout,
                      output=args.output, journal=not args.no_journal,
-                     max_content=args.max_size * 1024 * 1024)
+                     max_content=args.max_size * 1024 * 1024,
+                     processes=args.processes)
     if os.environ.get("SUDO_UID") and os.geteuid() == 0:
         # so the trace can be read and deleted without sudo afterwards
         try:
@@ -100,6 +101,9 @@ def main(argv=None):
     t.add_argument("--max-size", type=int, default=16, metavar="MB",
                    help="largest file whose content is stored (default 16)")
     t.add_argument("--timeout", type=float, help="kill the program after N seconds")
+    t.add_argument("--processes", choices=["auto", "strace", "poll", "none"],
+                   default="auto", help="how to list started programs (default: "
+                   "strace if installed, else polling)")
     t.add_argument("--no-journal", action="store_true", help="do not read journalctl")
     t.add_argument("command", nargs=argparse.REMAINDER, help="-- program [args...]")
     t.set_defaults(func=cmd_trace)

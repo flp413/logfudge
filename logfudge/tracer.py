@@ -23,6 +23,7 @@ import pwd
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -32,7 +33,7 @@ import psutil
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-from . import snapshot, traceformat
+from . import snapshot, strace, traceformat
 from .snapshot import Entry
 
 DEFAULT_WATCH = ["/etc", "/home", "/opt", "/tmp", "/var/log"]
@@ -288,8 +289,14 @@ def trace(command: List[str], watch: Optional[List[str]] = None,
           exclude: Optional[List[str]] = None, append_globs=None,
           timeout: Optional[float] = None, output: Optional[str] = None,
           journal: bool = True, max_content: int = MAX_CONTENT,
-          processes: str = "poll", echo: bool = True) -> dict:
-    """Run ``command`` and return the trace (also saved to ``output``)."""
+          processes: str = "auto", echo: bool = True) -> dict:
+    """Run ``command`` and return the trace (also saved to ``output``).
+
+    ``processes`` is "strace", "poll" (psutil, misses short lived ones),
+    "none", or "auto" to use strace when it is installed.
+    """
+    if processes == "auto":
+        processes = "strace" if strace.available() else "poll"
     watch = [os.path.abspath(p) for p in (watch or DEFAULT_WATCH)]
     watch = [p for p in watch if os.path.isdir(p)]
     exclude = list(DEFAULT_EXCLUDE if exclude is None else exclude)
@@ -297,7 +304,14 @@ def trace(command: List[str], watch: Optional[List[str]] = None,
         exclude.append(os.path.abspath(output))
     append_globs = DEFAULT_APPEND if append_globs is None else append_globs
 
-    command_run = list(command)
+    strace_log = None
+    if processes == "strace":
+        fd, strace_log = tempfile.mkstemp(prefix="logfudge-", suffix=".strace")
+        os.close(fd)
+        exclude.append(strace_log)
+        command_run = strace.wrap(command, strace_log)
+    else:
+        command_run = list(command)
 
     before = snapshot.walk(watch, exclude)
 
@@ -339,6 +353,10 @@ def trace(command: List[str], watch: Optional[List[str]] = None,
     finally:
         observer.stop()
         observer.join()
+        if strace_log:
+            with open(strace_log, errors="replace") as f:
+                procs = strace.parse(f.read(), t0)
+            os.unlink(strace_log)
 
     if echo:
         if stdout:
@@ -361,6 +379,7 @@ def trace(command: List[str], watch: Optional[List[str]] = None,
         **status,
         "stdout": stdout,
         "stderr": stderr,
+        "process_source": processes,
         "processes": procs,
         "events": events,
         "changes": changes,
