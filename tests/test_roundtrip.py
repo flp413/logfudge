@@ -159,3 +159,49 @@ def test_cli_roundtrip(dirs, tmp_path):
                     "-t", str(dst), "--no-owners"], check=True, env=env)
     assert in_target(dst, src / "a").read_text() == "hi\n"
 
+
+def test_file_replaced_by_directory_and_back(dirs, tmp_path):
+    src, dst = dirs
+    (src / "was_file").write_text("x")
+    (src / "was_dir").mkdir()
+    t = run_trace(src, f"""
+        rm {src}/was_file; mkdir {src}/was_file; echo in > {src}/was_file/f
+        rmdir {src}/was_dir; echo now > {src}/was_dir
+    """, tmp_path)
+    assert not [c for c in t["changes"] if c["op"] == "delete"]
+
+    in_target(dst, src / "was_file").parent.mkdir(parents=True)
+    in_target(dst, src / "was_file").write_text("x")
+    in_target(dst, src / "was_dir").mkdir()
+    replay(t, dst)
+    assert in_target(dst, src / "was_file/f").read_text() == "in\n"
+    assert in_target(dst, src / "was_dir").read_text() == "now\n"
+
+
+def test_moved_directory_and_odd_names(dirs, tmp_path):
+    src, dst = dirs
+    (src / "old/sub").mkdir(parents=True)
+    (src / "old/sub/f").write_text("a")
+    t = run_trace(src, f"""
+        mv {src}/old {src}/new
+        echo č > "{src}/šumnik ž.txt"
+        : > "{src}/empty file"
+    """, tmp_path)
+    p = in_target(dst, src / "old/sub/f")
+    p.parent.mkdir(parents=True)
+    p.write_text("a")
+    replay(t, dst)
+    assert not in_target(dst, src / "old").exists()
+    assert in_target(dst, src / "new/sub/f").read_text() == "a"
+    assert in_target(dst, src / "šumnik ž.txt").read_text() == "č\n"
+    assert in_target(dst, src / "empty file").read_bytes() == b""
+
+
+def test_read_only_directory_gets_its_files(dirs, tmp_path):
+    src, dst = dirs
+    t = run_trace(src, f"mkdir {src}/ro; echo r > {src}/ro/f; chmod 555 {src}/ro", tmp_path)
+    replay(t, dst)
+    ro = in_target(dst, src / "ro")
+    assert (ro / "f").read_text() == "r\n"
+    assert oct(ro.stat().st_mode & 0o777) == "0o555"
+    ro.chmod(0o755)  # so pytest can clean up
