@@ -23,7 +23,10 @@ FetchContent_Declare(detours
     GIT_TAG 8ec477064c39a260fb6d9916c3e602168e63c0a4
     # no CMakeLists.txt there, this only downloads the sources
     SOURCE_SUBDIR none)
-FetchContent_MakeAvailable(detours)
+FetchContent_Declare(json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(json detours)
 
 # Detours ships with nmake files only, so it is built here as a static
 # library. uimports.cpp is included by creatwth.cpp and not built on its own.
@@ -54,3 +57,9 @@ endif()
 add_library(logfudge_hook SHARED src/hook.cpp src/hook.def)
 target_link_libraries(logfudge_hook PRIVATE detours advapi32)
 set_target_properties(logfudge_hook PROPERTIES PREFIX "")
+
+add_executable(logfudge src/main.cpp)
+target_link_libraries(logfudge PRIVATE detours nlohmann_json::nlohmann_json advapi32)
+if(NOT MSVC)
+    target_link_options(logfudge PRIVATE -municode)
+endif()
