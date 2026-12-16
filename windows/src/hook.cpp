@@ -1,14 +1,15 @@
 // logfudge_hook.dll
 //
 // Injected into the traced program (and every program it starts) with
-// DetourCreateProcessWithDllEx. It hooks the Win32 calls that change files
-// or start processes, and appends one JSON line per call to the
+// DetourCreateProcessWithDllEx. It hooks the Win32 calls that change files,
+// the registry or start processes, and appends one JSON line per call to the
 // event log named in %LOGFUDGE_EVENT_LOG%. It does not try to record data;
 // the launcher reads the final state of every reported path once the
 // program has finished.
 
 #include <windows.h>
 #include <detours.h>
+#include <sddl.h>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,7 @@ HMODULE g_self = nullptr;
 HANDLE g_log = INVALID_HANDLE_VALUE;
 DWORD g_tls = TLS_OUT_OF_INDEXES;
 std::string g_dll_path;      // ANSI path of this DLL, for child processes
+std::wstring g_user_sid;     // \REGISTRY\USER\<sid> is HKCU
 
 // ---------------------------------------------------------------- real APIs
 // Pointers start at the kernelbase export when there is one. kernel32 and
@@ -51,6 +53,16 @@ decltype(&RemoveDirectoryW) Real_RemoveDirectoryW = RemoveDirectoryW;
 decltype(&RemoveDirectoryA) Real_RemoveDirectoryA = RemoveDirectoryA;
 decltype(&CreateProcessW) Real_CreateProcessW = CreateProcessW;
 decltype(&CreateProcessA) Real_CreateProcessA = CreateProcessA;
+decltype(&RegSetValueExW) Real_RegSetValueExW = RegSetValueExW;
+decltype(&RegSetValueExA) Real_RegSetValueExA = RegSetValueExA;
+decltype(&RegSetKeyValueW) Real_RegSetKeyValueW = RegSetKeyValueW;
+decltype(&RegDeleteValueW) Real_RegDeleteValueW = RegDeleteValueW;
+decltype(&RegDeleteValueA) Real_RegDeleteValueA = RegDeleteValueA;
+decltype(&RegCreateKeyExW) Real_RegCreateKeyExW = RegCreateKeyExW;
+decltype(&RegCreateKeyExA) Real_RegCreateKeyExA = RegCreateKeyExA;
+decltype(&RegDeleteKeyExW) Real_RegDeleteKeyExW = RegDeleteKeyExW;
+decltype(&RegDeleteKeyW) Real_RegDeleteKeyW = RegDeleteKeyW;
+decltype(&RegDeleteTreeW) Real_RegDeleteTreeW = RegDeleteTreeW;
 
 // ------------------------------------------------------------ recursion guard
 // Logging itself calls WriteFile and friends; a thread that is already
@@ -157,6 +169,67 @@ void log_path(const char* call, const std::wstring& raw, const char* key = "path
     std::wstring p = full_path(raw);
     if (!is_disk_path(p)) return;
     Event(call).str(key, p).write();
+}
+
+// --------------------------------------------------------- registry key names
+
+typedef LONG(NTAPI* NtQueryKey_t)(HANDLE, int, PVOID, ULONG, PULONG);
+
+// \REGISTRY\MACHINE\SOFTWARE\X  -> HKLM\SOFTWARE\X
+// \REGISTRY\USER\<my sid>\X     -> HKCU\X
+// \REGISTRY\USER\<my sid>_Classes\X -> HKCU\Software\Classes\X
+std::wstring friendly_key(const std::wstring& nt) {
+    auto starts = [&](const std::wstring& prefix) {
+        return nt.size() >= prefix.size() &&
+               _wcsnicmp(nt.c_str(), prefix.c_str(), prefix.size()) == 0;
+    };
+    auto rest = [&](size_t n) { return nt.substr(n); };
+    const std::wstring machine = L"\\REGISTRY\\MACHINE";
+    const std::wstring user = L"\\REGISTRY\\USER\\";
+    if (starts(machine)) return L"HKLM" + rest(machine.size());
+    if (!g_user_sid.empty()) {
+        std::wstring classes = user + g_user_sid + L"_Classes";
+        std::wstring me = user + g_user_sid;
+        if (starts(classes)) return L"HKCU\\Software\\Classes" + rest(classes.size());
+        if (starts(me)) return L"HKCU" + rest(me.size());
+    }
+    if (starts(user)) return L"HKU\\" + rest(user.size());
+    return nt;
+}
+
+std::wstring key_name(HKEY key) {
+    if (key == HKEY_CURRENT_USER) return L"HKCU";
+    if (key == HKEY_LOCAL_MACHINE) return L"HKLM";
+    if (key == HKEY_CLASSES_ROOT) return L"HKCR";
+    if (key == HKEY_USERS) return L"HKU";
+    static auto NtQueryKey = reinterpret_cast<NtQueryKey_t>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryKey")));
+    if (!NtQueryKey) return L"";
+    std::vector<BYTE> buf(1024);
+    ULONG needed = 0;
+    const int KeyNameInformation = 3;
+    LONG st = NtQueryKey(key, KeyNameInformation, buf.data(), static_cast<ULONG>(buf.size()), &needed);
+    if (st != 0 && needed > buf.size()) {
+        buf.resize(needed);
+        st = NtQueryKey(key, KeyNameInformation, buf.data(), static_cast<ULONG>(buf.size()), &needed);
+    }
+    if (st != 0) return L"";
+    // KEY_NAME_INFORMATION { ULONG NameLength; WCHAR Name[1]; }
+    ULONG len = *reinterpret_cast<ULONG*>(buf.data());
+    const wchar_t* name = reinterpret_cast<const wchar_t*>(buf.data() + sizeof(ULONG));
+    return friendly_key(std::wstring(name, len / sizeof(wchar_t)));
+}
+
+std::wstring join_key(HKEY key, const std::wstring& sub) {
+    std::wstring base = key_name(key);
+    if (sub.empty()) return base;
+    return base + L"\\" + sub;
+}
+
+void log_value(const char* call, HKEY key, const std::wstring& sub, const std::wstring& value) {
+    std::wstring k = join_key(key, sub);
+    if (k.empty()) return;
+    Event(call).str("key", k).str("value", value).write();
 }
 
 // ------------------------------------------------------------------- files
@@ -333,12 +406,138 @@ BOOL WINAPI My_CreateProcessA(LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa,
     return ok;
 }
 
+// ----------------------------------------------------------------- registry
+
+LONG WINAPI My_RegSetValueExW(HKEY key, LPCWSTR value, DWORD reserved, DWORD type,
+                              const BYTE* data, DWORD size) {
+    LONG rc = Real_RegSetValueExW(key, value, reserved, type, data, size);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS) log_value("RegSetValue", key, L"", value ? value : L"");
+    return rc;
+}
+
+LONG WINAPI My_RegSetValueExA(HKEY key, LPCSTR value, DWORD reserved, DWORD type,
+                              const BYTE* data, DWORD size) {
+    LONG rc = Real_RegSetValueExA(key, value, reserved, type, data, size);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS) log_value("RegSetValue", key, L"", from_ansi(value));
+    return rc;
+}
+
+LONG WINAPI My_RegSetKeyValueW(HKEY key, LPCWSTR sub, LPCWSTR value, DWORD type,
+                               LPCVOID data, DWORD size) {
+    LONG rc = Real_RegSetKeyValueW(key, sub, value, type, data, size);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS)
+        log_value("RegSetValue", key, sub ? sub : L"", value ? value : L"");
+    return rc;
+}
+
+LONG WINAPI My_RegDeleteValueW(HKEY key, LPCWSTR value) {
+    LONG rc = Real_RegDeleteValueW(key, value);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS) log_value("RegDeleteValue", key, L"", value ? value : L"");
+    return rc;
+}
+
+LONG WINAPI My_RegDeleteValueA(HKEY key, LPCSTR value) {
+    LONG rc = Real_RegDeleteValueA(key, value);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS) log_value("RegDeleteValue", key, L"", from_ansi(value));
+    return rc;
+}
+
+void log_created_key(PHKEY result, LPDWORD disposition) {
+    DWORD d = disposition ? *disposition : REG_CREATED_NEW_KEY;
+    if (d != REG_CREATED_NEW_KEY || !result) return;
+    std::wstring k = key_name(*result);
+    if (!k.empty()) Event("RegCreateKey").str("key", k).write();
+}
+
+LONG WINAPI My_RegCreateKeyExW(HKEY key, LPCWSTR sub, DWORD reserved, LPWSTR cls, DWORD options,
+                               REGSAM sam, const LPSECURITY_ATTRIBUTES sa, PHKEY result,
+                               LPDWORD disposition) {
+    DWORD local = 0;
+    if (!disposition) disposition = &local;
+    LONG rc = Real_RegCreateKeyExW(key, sub, reserved, cls, options, sam, sa, result, disposition);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS) log_created_key(result, disposition);
+    return rc;
+}
+
+LONG WINAPI My_RegCreateKeyExA(HKEY key, LPCSTR sub, DWORD reserved, LPSTR cls, DWORD options,
+                               REGSAM sam, const LPSECURITY_ATTRIBUTES sa, PHKEY result,
+                               LPDWORD disposition) {
+    DWORD local = 0;
+    if (!disposition) disposition = &local;
+    LONG rc = Real_RegCreateKeyExA(key, sub, reserved, cls, options, sam, sa, result, disposition);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS) log_created_key(result, disposition);
+    return rc;
+}
+
+LONG WINAPI My_RegDeleteKeyExW(HKEY key, LPCWSTR sub, REGSAM sam, DWORD reserved) {
+    std::wstring k;
+    {
+        Guard g;
+        if (g) k = join_key(key, sub ? sub : L"");
+    }
+    LONG rc = Real_RegDeleteKeyExW(key, sub, sam, reserved);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS && !k.empty()) Event("RegDeleteKey").str("key", k).write();
+    return rc;
+}
+
+LONG WINAPI My_RegDeleteKeyW(HKEY key, LPCWSTR sub) {
+    std::wstring k;
+    {
+        Guard g;
+        if (g) k = join_key(key, sub ? sub : L"");
+    }
+    LONG rc = Real_RegDeleteKeyW(key, sub);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS && !k.empty()) Event("RegDeleteKey").str("key", k).write();
+    return rc;
+}
+
+LONG WINAPI My_RegDeleteTreeW(HKEY key, LPCWSTR sub) {
+    std::wstring k;
+    {
+        Guard g;
+        if (g) k = join_key(key, sub ? sub : L"");
+    }
+    LONG rc = Real_RegDeleteTreeW(key, sub);
+    Guard g;
+    if (g && rc == ERROR_SUCCESS && !k.empty()) Event("RegDeleteKey").str("key", k).write();
+    return rc;
+}
+
 // -------------------------------------------------------------------- setup
+
+std::wstring current_user_sid() {
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return L"";
+    std::vector<BYTE> buf(256);
+    DWORD n = 0;
+    std::wstring out;
+    if (GetTokenInformation(token, TokenUser, buf.data(), static_cast<DWORD>(buf.size()), &n)) {
+        LPWSTR s = nullptr;
+        if (ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid, &s)) {
+            out = s;
+            LocalFree(s);
+        }
+    }
+    CloseHandle(token);
+    return out;
+}
 
 #define HOOKS(X)                                                                    \
     X(CreateFileW) X(CreateFileA) X(DeleteFileW) X(DeleteFileA) X(MoveFileExW)      \
     X(MoveFileWithProgressW) X(CopyFileExW) X(CreateDirectoryW) X(CreateDirectoryA) \
-    X(RemoveDirectoryW) X(RemoveDirectoryA) X(CreateProcessW) X(CreateProcessA)
+    X(RemoveDirectoryW) X(RemoveDirectoryA) X(CreateProcessW) X(CreateProcessA)     \
+    X(RegSetValueExW) X(RegSetValueExA) X(RegSetKeyValueW) X(RegDeleteValueW)       \
+    X(RegDeleteValueA) X(RegCreateKeyExW) X(RegCreateKeyExA) X(RegDeleteKeyExW)     \
+    X(RegDeleteKeyW) X(RegDeleteTreeW)
 
 void attach() {
     Real_WriteFile = resolve("WriteFile", Real_WriteFile);
@@ -356,6 +555,7 @@ void attach() {
     char dll[MAX_PATH * 2];
     GetModuleFileNameA(g_self, dll, sizeof(dll));
     g_dll_path = dll;
+    g_user_sid = current_user_sid();
 
     wchar_t exe[MAX_PATH * 2];
     GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);

@@ -1,5 +1,6 @@
 // logfudge.exe: start a program with logfudge_hook.dll injected, collect what
-// it (and every program it started) changed in the file system.
+// it (and every program it started) changed in the file system and the
+// registry, and replay those changes somewhere else.
 //
 //   logfudge capture -o trace.json [--timeout SEC] -- program [args...]
 //   logfudge show    trace.json
@@ -103,6 +104,39 @@ std::wstring full_path(const std::wstring& p) {
     return out;
 }
 
+// ------------------------------------------------------------------ registry
+
+struct RegPath {
+    HKEY root = nullptr;
+    std::wstring sub;
+};
+
+RegPath split_key(const std::wstring& key) {
+    static const std::pair<const wchar_t*, HKEY> roots[] = {
+        {L"HKCU", HKEY_CURRENT_USER}, {L"HKLM", HKEY_LOCAL_MACHINE},
+        {L"HKCR", HKEY_CLASSES_ROOT}, {L"HKU", HKEY_USERS}};
+    RegPath out;
+    size_t slash = key.find(L'\\');
+    std::wstring head = key.substr(0, slash);
+    for (auto& r : roots) {
+        if (_wcsicmp(head.c_str(), r.first) == 0) {
+            out.root = r.second;
+            out.sub = slash == std::wstring::npos ? L"" : key.substr(slash + 1);
+        }
+    }
+    return out;
+}
+
+bool key_exists(const std::wstring& key) {
+    RegPath p = split_key(key);
+    if (!p.root) return false;
+    HKEY h;
+    if (RegOpenKeyExW(p.root, p.sub.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &h) != ERROR_SUCCESS)
+        return false;
+    RegCloseKey(h);
+    return true;
+}
+
 // ----------------------------------------------------------------- capture
 
 struct Touched {
@@ -186,6 +220,33 @@ json file_change(const std::wstring& path, const Touched& files, ULONGLONG start
     return op;
 }
 
+json value_change(const std::wstring& key, const std::wstring& value, bool deleted) {
+    RegPath p = split_key(key);
+    if (!p.root) return nullptr;
+    json base = {{"key", to_utf8(key)}, {"value", to_utf8(value)}};
+    HKEY h;
+    LONG rc = RegOpenKeyExW(p.root, p.sub.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &h);
+    bool opened = rc == ERROR_SUCCESS;
+    DWORD type = 0, size = 0;
+    if (opened) rc = RegQueryValueExW(h, value.c_str(), nullptr, &type, nullptr, &size);
+    if (rc != ERROR_SUCCESS) {
+        if (opened) RegCloseKey(h);
+        // value (or its whole key) is gone; only worth replaying if the
+        // program deleted it, otherwise it was set and removed again
+        if (rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND) return nullptr;
+        base["op"] = "reg_delete_value";
+        return deleted ? base : nullptr;
+    }
+    std::vector<unsigned char> data(size);
+    RegQueryValueExW(h, value.c_str(), nullptr, &type, data.data(), &size);
+    RegCloseKey(h);
+    data.resize(size);
+    base["op"] = "reg_set";
+    base["type"] = type;
+    base["data"] = base64_encode(data.data(), data.size());
+    return base;
+}
+
 int capture(const std::wstring& output, const std::vector<std::wstring>& command, DWORD timeout_ms) {
     std::wstring dll = exe_dir() + L"\\logfudge_hook.dll";
     if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -249,6 +310,9 @@ int capture(const std::wstring& output, const std::vector<std::wstring>& command
     std::wstring out_full = lower(full_path(output));
     std::wstring log_l = lower(log);
     Touched files;
+    std::vector<std::pair<std::wstring, std::wstring>> values;  // key, value
+    std::set<std::pair<std::wstring, std::wstring>> seen_values, deleted_values;
+    std::vector<std::wstring> made_keys, gone_keys;
     json events = json::array(), processes = json::array();
     std::map<long long, long long> parent;
 
@@ -292,6 +356,16 @@ int capture(const std::wstring& output, const std::vector<std::wstring>& command
                     walk_dir(dest, files);
                 }
             }
+        } else if (call == "RegSetValue" || call == "RegDeleteValue") {
+            auto kv = std::make_pair(from_utf8(e["key"]), from_utf8(e["value"]));
+            auto kl = std::make_pair(lower(kv.first), lower(kv.second));
+            if (seen_values.insert(kl).second) values.push_back(kv);
+            if (call == "RegDeleteValue") deleted_values.insert(kl);
+            else deleted_values.erase(kl);
+        } else if (call == "RegCreateKey") {
+            made_keys.push_back(from_utf8(e["key"]));
+        } else if (call == "RegDeleteKey") {
+            gone_keys.push_back(from_utf8(e["key"]));
         }
         events.push_back(e);
     }
@@ -314,6 +388,18 @@ int capture(const std::wstring& output, const std::vector<std::wstring>& command
         json c = file_change(p, files, started);
         if (!c.is_null()) changes.push_back(c);
     }
+    std::set<std::wstring> done;
+    for (auto& k : made_keys)
+        if (key_exists(k) && done.insert(lower(k)).second)
+            changes.push_back({{"op", "reg_create_key"}, {"key", to_utf8(k)}});
+    for (auto& kv : values) {
+        auto kl = std::make_pair(lower(kv.first), lower(kv.second));
+        json c = value_change(kv.first, kv.second, deleted_values.count(kl) > 0);
+        if (!c.is_null()) changes.push_back(c);
+    }
+    for (auto& k : gone_keys)
+        if (!key_exists(k) && done.insert(lower(k)).second)
+            changes.push_back({{"op", "reg_delete_key"}, {"key", to_utf8(k)}});
 
     wchar_t host[256] = L"", user[256] = L"";
     DWORD hn = 256, un = 256;
@@ -370,11 +456,16 @@ int show(const std::wstring& path) {
     std::printf("\nchanges:\n");
     for (auto& c : t["changes"]) {
         std::string op = c["op"];
-        std::string what = c["path"];
+        std::string what = c.contains("path") ? c["path"].get<std::string>()
+                                              : c["key"].get<std::string>();
+        if (c.contains("value")) what += " : " + c["value"].get<std::string>();
         std::string detail;
         if (op == "write")
             detail = c["data"].is_null() ? "  (" + c.value("skipped", "") + ")"
                                          : "  " + std::to_string(c.value("size", 0ull)) + " bytes";
+        if (op == "reg_set")
+            detail = "  type " + std::to_string(c.value("type", 0)) + ", " +
+                     std::to_string(base64_decode(c["data"]).size()) + " bytes";
         std::printf("  %-16s %s%s\n", op.c_str(), what.c_str(), detail.c_str());
     }
     return 0;
