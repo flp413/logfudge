@@ -4,6 +4,7 @@
 //
 //   logfudge capture -o trace.json [--timeout SEC] -- program [args...]
 //   logfudge show    trace.json
+//   logfudge replay  trace.json [--target-root DIR] [--reg-root KEY] [--dry-run] [-y]
 
 #include <windows.h>
 #include <detours.h>
@@ -36,7 +37,8 @@ int usage() {
     std::fputs(
         "usage:\n"
         "  logfudge capture -o TRACE [--timeout SEC] -- program [args...]\n"
-        "  logfudge show TRACE\n",
+        "  logfudge show TRACE\n"
+        "  logfudge replay TRACE [--target-root DIR] [--reg-root KEY] [--dry-run] [-y]\n",
         stderr);
     return 2;
 }
@@ -471,6 +473,186 @@ int show(const std::wstring& path) {
     return 0;
 }
 
+// ------------------------------------------------------------------ replay
+
+struct Replayer {
+    std::wstring target_root;  // empty: real paths
+    std::wstring reg_root;     // empty: real keys
+    bool dry_run = false;
+    int applied = 0, failed = 0, skipped = 0;
+
+    std::wstring map_path(const std::wstring& p) const {
+        if (target_root.empty()) return p;
+        // C:\dir\file -> <root>\C\dir\file
+        std::wstring rest = p;
+        if (rest.size() >= 2 && rest[1] == L':') rest = rest.substr(0, 1) + rest.substr(2);
+        return target_root + L"\\" + rest;
+    }
+
+    std::wstring map_key(const std::wstring& k) const {
+        return reg_root.empty() ? k : reg_root + L"\\" + k;
+    }
+
+    static bool make_dirs(const std::wstring& dir) {
+        if (dir.empty()) return true;
+        DWORD a = GetFileAttributesW(dir.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES) return (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        size_t slash = dir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos && slash > 2) make_dirs(dir.substr(0, slash));
+        return CreateDirectoryW(dir.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+    }
+
+    static bool remove_tree(const std::wstring& p) {
+        DWORD a = GetFileAttributesW(p.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES) return true;
+        SetFileAttributesW(p.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+        if (!(a & FILE_ATTRIBUTE_DIRECTORY)) return DeleteFileW(p.c_str()) != 0;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((p + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                std::wstring n = fd.cFileName;
+                if (n != L"." && n != L"..") remove_tree(p + L"\\" + n);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        return RemoveDirectoryW(p.c_str()) != 0;
+    }
+
+    bool apply(const json& c) {
+        std::string op = c["op"];
+        std::wstring path = c.contains("path") ? map_path(from_utf8(c["path"])) : L"";
+        std::wstring key = c.contains("key") ? map_key(from_utf8(c["key"])) : L"";
+        std::wstring value = from_utf8(c.value("value", ""));
+        std::wstring shown = path.empty() ? key + (c.contains("value") ? L" : " + value : L"") : path;
+        if (dry_run) {
+            std::printf("[dry-run] %-16s %s\n", op.c_str(), to_utf8(shown).c_str());
+            return true;
+        }
+        bool ok = true;
+        if (op == "mkdir") {
+            ok = make_dirs(path);
+        } else if (op == "write") {
+            if (c["data"].is_null()) {
+                std::printf("skip             %s (%s)\n", to_utf8(path).c_str(),
+                            c.value("skipped", "no data").c_str());
+                ++skipped;
+                return true;
+            }
+            auto data = base64_decode(c["data"]);
+            make_dirs(path.substr(0, path.find_last_of(L"\\/")));
+            SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            ok = h != INVALID_HANDLE_VALUE;
+            if (ok) {
+                DWORD n = 0;
+                ok = data.empty() || WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &n, nullptr);
+                CloseHandle(h);
+                DWORD attr = c.value("attributes", 0u);
+                if (attr) SetFileAttributesW(path.c_str(), attr);
+            }
+        } else if (op == "delete") {
+            ok = remove_tree(path);
+        } else if (op == "reg_create_key" || op == "reg_set" || op == "reg_delete_value" ||
+                   op == "reg_delete_key") {
+            RegPath p = split_key(key);
+            if (!p.root) {
+                std::printf("skip             %s (unknown root)\n", to_utf8(key).c_str());
+                ++skipped;
+                return true;
+            }
+            LONG rc = ERROR_SUCCESS;
+            if (op == "reg_delete_key") {
+                rc = RegDeleteTreeW(p.root, p.sub.c_str());
+                if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND)
+                    rc = RegDeleteKeyExW(p.root, p.sub.c_str(), KEY_WOW64_64KEY, 0);
+                if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+            } else {
+                HKEY h;
+                rc = RegCreateKeyExW(p.root, p.sub.c_str(), 0, nullptr, 0,
+                                     KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &h, nullptr);
+                if (rc == ERROR_SUCCESS) {
+                    if (op == "reg_set") {
+                        auto data = base64_decode(c["data"]);
+                        rc = RegSetValueExW(h, value.c_str(), 0, c["type"].get<DWORD>(),
+                                            data.data(), static_cast<DWORD>(data.size()));
+                    } else if (op == "reg_delete_value") {
+                        rc = RegDeleteValueW(h, value.c_str());
+                        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+                    }
+                    RegCloseKey(h);
+                }
+            }
+            ok = rc == ERROR_SUCCESS;
+            if (!ok) SetLastError(rc);
+        } else {
+            std::printf("skip             unknown operation %s\n", op.c_str());
+            ++skipped;
+            return true;
+        }
+        if (ok) {
+            std::printf("%-16s %s\n", op.c_str(), to_utf8(shown).c_str());
+        } else {
+            std::printf("FAILED %-9s %s (error %lu)\n", op.c_str(), to_utf8(shown).c_str(),
+                        GetLastError());
+        }
+        return ok;
+    }
+
+    void run(const json& trace) {
+        static const std::map<std::string, int> order = {
+            {"mkdir", 0}, {"write", 1}, {"reg_create_key", 2}, {"reg_set", 3},
+            {"delete", 4}, {"reg_delete_value", 5}, {"reg_delete_key", 6}};
+        std::vector<json> ops(trace["changes"].begin(), trace["changes"].end());
+        auto depth = [](const json& c) {
+            std::string s = c.contains("path") ? c["path"].get<std::string>() : c["key"].get<std::string>();
+            return static_cast<int>(std::count(s.begin(), s.end(), '\\'));
+        };
+        std::stable_sort(ops.begin(), ops.end(), [&](const json& a, const json& b) {
+            int oa = order.count(a["op"]) ? order.at(a["op"]) : 9;
+            int ob = order.count(b["op"]) ? order.at(b["op"]) : 9;
+            if (oa != ob) return oa < ob;
+            // parents are created first and deleted last
+            bool del = a["op"] == "delete" || a["op"] == "reg_delete_key";
+            return del ? depth(a) > depth(b) : depth(a) < depth(b);
+        });
+        for (auto& c : ops) {
+            if (apply(c)) ++applied;
+            else ++failed;
+        }
+        applied -= skipped;
+    }
+};
+
+int replay(const std::wstring& path, const std::wstring& target_root, const std::wstring& reg_root,
+           bool dry_run, bool yes) {
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    json t = json::parse(in, nullptr, false);
+    if (t.is_discarded() || t.value("format_version", 0) != 2 || t.value("platform", "") != "windows") {
+        std::wcerr << L"not a Windows logfudge trace: " << path << L"\n";
+        return 1;
+    }
+    bool live = target_root.empty() || reg_root.empty();
+    if (live && !dry_run && !yes) {
+        std::printf("Replay %zu changes onto this machine's %s? [y/N] ", t["changes"].size(),
+                    target_root.empty() && reg_root.empty() ? "files and registry"
+                    : target_root.empty()                   ? "files"
+                                                            : "registry");
+        std::fflush(stdout);
+        std::string answer;
+        std::getline(std::cin, answer);
+        if (answer != "y" && answer != "Y") return 1;
+    }
+    Replayer r;
+    r.target_root = target_root.empty() ? L"" : full_path(target_root);
+    r.reg_root = reg_root;
+    r.dry_run = dry_run;
+    r.run(t);
+    std::fprintf(stderr, "\napplied %d, skipped %d, failed %d\n", r.applied, r.skipped, r.failed);
+    return r.failed ? 1 : 0;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -501,5 +683,22 @@ int wmain(int argc, wchar_t** argv) {
         return capture(output, command, timeout);
     }
     if (mode == L"show") return show(rest[0]);
+    if (mode == L"replay") {
+        std::wstring target, reg;
+        bool dry = false, yes = false;
+        for (size_t i = 1; i < rest.size(); ++i) {
+            if ((rest[i] == L"--target-root" || rest[i] == L"-t") && i + 1 < rest.size())
+                target = rest[++i];
+            else if (rest[i] == L"--reg-root" && i + 1 < rest.size())
+                reg = rest[++i];
+            else if (rest[i] == L"--dry-run" || rest[i] == L"-n")
+                dry = true;
+            else if (rest[i] == L"-y" || rest[i] == L"--yes")
+                yes = true;
+            else
+                return usage();
+        }
+        return replay(rest[0], target, reg, dry, yes);
+    }
     return usage();
 }
