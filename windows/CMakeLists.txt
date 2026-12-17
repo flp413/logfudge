@@ -63,3 +63,8 @@ target_link_libraries(logfudge PRIVATE detours nlohmann_json::nlohmann_json adva
 if(NOT MSVC)
     target_link_options(logfudge PRIVATE -municode)
 endif()
+
+add_executable(sample_program tests/sample_program.cpp)
+if(NOT MSVC)
+    target_link_options(sample_program PRIVATE -municode)
+endif()
