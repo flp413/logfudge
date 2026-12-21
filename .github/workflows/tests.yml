@@ -17,3 +17,32 @@ jobs:
       - run: sudo apt-get install -y strace
       - run: pip install -e .[test]
       - run: pytest -q
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: build
+        run: |
+          cmake -S windows -B build -A x64
+          cmake --build build --config Release
+      - name: capture and replay
+        run: powershell -ExecutionPolicy Bypass -File windows\tests\run_test.ps1 -Bin build\bin\Release
+      - name: smoke test with cmd, reg.exe and PowerShell
+        run: powershell -ExecutionPolicy Bypass -File windows\tests\smoke.ps1 -Bin build\bin\Release
+      - uses: actions/upload-artifact@v5
+        with:
+          name: logfudge-windows
+          path: |
+            build/bin/Release/logfudge.exe
+            build/bin/Release/logfudge_hook.dll
+
+  mingw:
+    # same code cross compiled from Linux, to keep it building with GCC too
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get install -y mingw-w64
+      - run: |
+          cmake -S windows -B build -DCMAKE_TOOLCHAIN_FILE=$PWD/windows/mingw-toolchain.cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j4
