@@ -1,13 +1,19 @@
 # logfudge
 
-logfudge runs a program on Linux and records what it changed on disk. It can
+logfudge runs a program and records what it changed on a system. It can
 then replay those changes on another machine or into a scratch directory.
 That program does not run a second time.
+
+There are two parts. On Linux it is a Python tool for files and logs. On
+Windows it is written in C++ and covers files, registry and child processes.
+Windows code lives in [`windows/`](windows).
 
 A program rarely makes all of its changes alone. `apt-get install` hands
 work to dpkg. `logger` asks syslog to write a line. A setup script calls
 `mkdir`, `mv` and `chmod`. logfudge records all of it, not only files that
 one process opened. A trace shows a program's whole footprint on a system.
+
+On Linux:
 
 ```
 sudo logfudge trace -o myapp.json -w /opt -w /tmp -w /var/log -- bash examples/setup_myapp.sh
@@ -15,7 +21,9 @@ logfudge show myapp.json
 sudo logfudge replay myapp.json --target-root /srv/copy    # or / on a second machine
 ```
 
-## How it works
+## Linux
+
+### How it works
 
 A trace comes from three sources.
 
@@ -53,7 +61,7 @@ as appended bytes and replayed in append mode. logfudge also reads journal
 entries from a run with `journalctl`. `replay --journal` sends them again
 through `logger`, with their identifier and priority.
 
-## Install
+### Install
 
 Python 3.9+ on Linux. strace is optional, but I recommend it.
 
@@ -66,7 +74,7 @@ sudo .venv/bin/logfudge --help
 A trace usually needs root. Programs worth a trace tend to write to system
 directories. Without root, unreadable files appear in a trace with no content.
 
-## Usage
+### Usage
 
 ```
 logfudge trace  -o TRACE [-w DIR ...] [-x PATTERN ...] [--timeout S] -- program [args]
@@ -82,7 +90,7 @@ logfudge replay TRACE --target-root DIR [--dry-run] [--journal] [--no-owners]
   A `..` in a path can't climb out of a target root.
 * `--dry-run` prints operations and changes nothing.
 
-## Example: package install
+### Example: package install
 
 `examples/install_package.sh` installs `tree` with apt-get. I traced it with
 `-w /usr/bin -w /usr/share/doc -w /var/lib/dpkg -w /var/log` on Ubuntu 24.04.
@@ -124,7 +132,7 @@ changes:
   append  /var/log/myapp_setup.log  50 bytes at offset 0  0644 root:root
 ```
 
-## Limitations
+### Limitations
 
 * inotify can't tell who made a change. Other programs that write to watched
   directories during a run end up in a trace too. A quiet machine or VM helps.
@@ -139,9 +147,93 @@ changes:
 * Large trees can hit `fs.inotify.max_user_watches`.
 * Files over 16 MB (`--max-size`) are listed without content.
 
+## Windows
+
+### How it works
+
+`logfudge.exe` starts a program in a suspended state. It injects
+`logfudge_hook.dll` with [Detours](https://github.com/microsoft/Detours)
+(`DetourCreateProcessWithDllEx`). That DLL hooks Win32 functions that change
+things:
+
+* files: `CreateFile` (with write access), `DeleteFile`, `MoveFileEx`,
+  `CopyFileEx`, `CreateDirectory`, `RemoveDirectory`
+* registry: `RegSetValueEx`, `RegSetKeyValue`, `RegDeleteValue`,
+  `RegCreateKeyEx`, `RegDeleteKey(Ex)`, `RegDeleteTree`
+* processes: `CreateProcess`. Each child also starts through Detours. That
+  way logfudge follows a whole process tree.
+
+Hooks sit on `kernelbase.dll` exports. kernel32 and advapi32 only forward
+there. A lot of Windows (`reg.exe`, for example) calls kernelbase directly.
+
+Every hook appends one JSON line to a shared event log. That log is opened
+with `FILE_APPEND_DATA`. Lines from different processes can't overwrite each
+other. `NtQueryKey` turns registry handles into readable paths.
+`\REGISTRY\USER\S-1-5-21-...\Software\X` becomes `HKCU\Software\X`.
+
+A job object holds a program and all of its children. logfudge waits until
+every process in it has exited. Then it reads final state of each reported
+file, value and key. Net changes go into a trace: file contents (base64),
+registry types and data, and deletions. A file that a program created and
+removed again is left out. A file opened with write access and never changed
+is left out too.
+
+### Build
+
+You need Visual Studio 2022 (or Build Tools) and CMake 3.20+. CMake
+downloads Detours and nlohmann/json by itself.
+
+```
+cmake -S windows -B build -A x64
+cmake --build build --config Release
+```
+
+`logfudge.exe` and `logfudge_hook.dll` end up in `build\bin\Release`. Keep
+them in one folder. MinGW cross builds from Linux work too
+(`-DCMAKE_TOOLCHAIN_FILE=windows/mingw-toolchain.cmake`).
+
+### Usage
+
+```
+logfudge capture -o trace.json [--timeout SEC] -- program [args...]
+logfudge show    trace.json
+logfudge replay  trace.json [--target-root DIR] [--reg-root KEY] [--dry-run] [-y]
+```
+
+With `--target-root C:\copy`, `C:\Users\x\file.txt` goes to
+`C:\copy\C\Users\x\file.txt`. With `--reg-root HKCU\Software\Replay`,
+`HKCU\Software\App` goes to `HKCU\Software\Replay\HKCU\Software\App`.
+With both, a replay leaves a real system alone. Without them, logfudge asks
+before it changes real files or keys.
+
+`windows\tests\run_test.ps1` captures `sample_program.exe`. That program
+writes text and binary files, moves a file into place and deletes one. It
+also sets and deletes registry values, deletes a key and starts `cmd.exe`,
+which writes a file. Then a script checks that trace and replays it into a
+sandbox. After that it undoes everything and replays it for real.
+`windows\tests\smoke.ps1` traces real tools: cmd built-ins, `copy`, `move`,
+`reg.exe` and PowerShell. GitHub Actions runs both after every push.
+
+### Limitations
+
+* 64-bit programs only. A 32-bit child still starts, but untraced, because
+  a 64-bit DLL can't load into it.
+* Only calls through hooked Win32 functions are seen. Programs that call
+  `NtCreateFile` and friends directly are missed. Same for `CreateFile2`,
+  `CopyFile2` and renames or deletes done with `SetFileInformationByHandle`
+  (MSVC `std::filesystem::remove` does that).
+* Work from processes a program didn't start is not captured. Windows
+  Installer is a big example. `msiexec` hands real install work to a service.
+* Windows event log is not captured.
+* ACLs, alternate data streams and timestamps of replayed files are not kept.
+* Some antivirus software blocks DLL injection.
+
 ## What changed since my first version
 
-My first version saved raw watchdog events. It read file contents
+Both versions started as course assignments. Both had problems that showed
+up only once I tested them properly.
+
+On Linux, my first version saved raw watchdog events. It read file contents
 as each event arrived. A few test scripts were enough to break it:
 
 * A config written to `/tmp` and then moved came back empty. It was already
@@ -155,6 +247,12 @@ as each event arrived. A few test scripts were enough to break it:
 A snapshot plus a final diff fixed four of these. strace fixed short
 commands. Each case has a test now.
 
+On Windows, my first version put its Detours hooks in its own process, not
+in a traced one. It only ever recorded itself. Registry key paths and file
+paths stayed empty, and a log loader for replay never got written. Now its
+DLL goes into a program and every child. logfudge reads results back once
+all of them have exited.
+
 ## Tests
 
 ```
@@ -162,12 +260,13 @@ pip install -e .[test]
 pytest
 ```
 
-Tests trace small shell scripts in temporary directories. They replay each
-trace into a second directory and compare both trees. No root needed.
-GitHub Actions runs them on Python 3.10 and 3.13.
+Linux tests trace small shell scripts in temporary directories. They replay
+each trace into a second directory and compare both trees. No root needed.
+GitHub Actions runs them on Python 3.10 and 3.13. It also builds Windows
+code with MSVC and MinGW and runs both PowerShell tests.
 
 ## Background
 
-This started as an assignment for Digital Forensics at Faculty of Computer
+This started as two assignments for Digital Forensics at Faculty of Computer
 and Information Science, University of Ljubljana (2024/25). I rewrote most
-of it later.
+of both later.
